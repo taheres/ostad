@@ -4,13 +4,9 @@ name: Ostadyar Android Build
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
   pull_request:
-    branches:
-      - main
-      - master
+    branches: [main, master]
 
 permissions:
   contents: read
@@ -40,48 +36,98 @@ jobs:
         with:
           packages: 'platform-tools'
 
-      - name: Install Android SDK components
+      - name: Install SDK components
         run: |
           sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
-      - name: Check project structure
+      - name: Extract ZIP if needed
+        shell: bash
         run: |
-          test -d app || (echo "ERROR: app folder not found" && exit 1)
-          test -f gradlew || (echo "ERROR: gradlew not found" && exit 1)
-          test -f settings.gradle -o -f settings.gradle.kts || \
-            (echo "ERROR: Gradle settings not found" && exit 1)
+          if ! find . -type f -name gradlew \
+            -not -path './.git/*' | grep -q .; then
+
+            mkdir -p "$RUNNER_TEMP/ostadyar-unpacked"
+
+            while IFS= read -r -d '' zipfile; do
+              echo "Extracting: $zipfile"
+              unzip -oq "$zipfile" \
+                -d "$RUNNER_TEMP/ostadyar-unpacked"
+            done < <(
+              find . -type f -name '*.zip' \
+                -not -path './.git/*' -print0
+            )
+          fi
+
+      - name: Find actual Gradle project root
+        shell: bash
+        run: |
+          FOUND=""
+
+          for wrapper in $(find . "$RUNNER_TEMP/ostadyar-unpacked" \
+            -type f -name gradlew 2>/dev/null); do
+
+            ROOT="$(dirname "$wrapper")"
+
+            if [ "$ROOT" = "." ]; then
+              ROOT="."
+            fi
+
+            if [ -d "$ROOT/app" ] && \
+              { [ -f "$ROOT/settings.gradle" ] || \
+                [ -f "$ROOT/settings.gradle.kts" ]; }; then
+              FOUND="$ROOT"
+              break
+            fi
+          done
+
+          if [ -z "$FOUND" ]; then
+            echo "::error::Android Gradle project root not found."
+            echo "Repository structure:"
+            find . -maxdepth 5 -type f | head -200
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$FOUND" >> "$GITHUB_ENV"
+          echo "Project root found: $FOUND"
 
       - name: Grant Gradle permission
-        run: chmod +x gradlew
+        run: chmod +x "$PROJECT_DIR/gradlew"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
       - name: Check Gradle
+        working-directory: ${{ env.PROJECT_DIR }}
         run: ./gradlew --version
 
       - name: Validate project
+        working-directory: ${{ env.PROJECT_DIR }}
         run: ./gradlew --no-daemon help
 
       - name: Clean project
+        working-directory: ${{ env.PROJECT_DIR }}
         run: ./gradlew --no-daemon clean
 
-      - name: Build APK
+      - name: Build Debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
         run: ./gradlew --no-daemon assembleDebug
 
       - name: Run unit tests
+        working-directory: ${{ env.PROJECT_DIR }}
         run: ./gradlew --no-daemon testDebugUnitTest
 
       - name: Verify APK
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          find app/build/outputs/apk -name "*.apk" -type f
-          test -n "$(find app/build/outputs/apk -name '*.apk' -type f)"
+          find app/build/outputs/apk -type f -name '*.apk'
+          test -n "$(find app/build/outputs/apk \
+            -type f -name '*.apk')"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: Ostadyar-1.7.0-APK
-          path: app/build/outputs/apk/**/*.apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/**/*.apk
           if-no-files-found: error
           retention-days: 30
 
@@ -91,7 +137,7 @@ jobs:
         with:
           name: Ostadyar-Build-Reports
           path: |
-            app/build/reports/
-            app/build/test-results/
+            **/build/reports/
+            **/build/test-results/
           if-no-files-found: ignore
           retention-days: 14
