@@ -4,9 +4,7 @@ name: Ostadyar Android Compiler
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
 
 permissions:
   contents: read
@@ -22,174 +20,101 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      # 1. دریافت مخزن
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. نصب Java 17
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      # 3. نصب Gradle بدون نیاز به gradlew
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      # 4. استخراج ZIPهای موجود در مخزن
-      - name: Extract project ZIP files
+      - name: Extract project ZIP files when necessary
         shell: bash
         run: |
           set -euo pipefail
-
           mkdir -p "$RUNNER_TEMP/ostadyar-unpacked"
 
           while IFS= read -r -d '' archive; do
             target="$RUNNER_TEMP/ostadyar-unpacked/$(basename "$archive" .zip)"
             mkdir -p "$target"
-            echo "Extracting: $archive"
+            echo "Extracting $archive"
             unzip -oq "$archive" -d "$target"
           done < <(
-            find "$GITHUB_WORKSPACE" \
-              -maxdepth 3 \
-              -type f \
-              -iname '*.zip' \
-              -not -path '*/.git/*' \
-              -print0
+            find "$GITHUB_WORKSPACE" -maxdepth 3 -type f -iname '*.zip' \
+              -not -path '*/.git/*' -print0
           )
 
-      # 5. پیدا کردن پوشه واقعی پروژه
-      - name: Locate Android project
+      - name: Locate Android Gradle project
         shell: bash
         run: |
           set -euo pipefail
-
           PROJECT=""
 
-          for root in \
-            "$GITHUB_WORKSPACE" \
-            "$RUNNER_TEMP/ostadyar-unpacked"
-          do
+          for root in "$GITHUB_WORKSPACE" "$RUNNER_TEMP/ostadyar-unpacked"; do
             [ -d "$root" ] || continue
 
             while IFS= read -r -d '' app_gradle; do
               candidate="$(dirname "$(dirname "$app_gradle")")"
 
-              if {
-                [ -f "$candidate/settings.gradle.kts" ] ||
-                [ -f "$candidate/settings.gradle" ]
-              } && {
-                [ -f "$candidate/build.gradle.kts" ] ||
-                [ -f "$candidate/build.gradle" ]
-              }; then
+              if { [ -f "$candidate/settings.gradle.kts" ] || [ -f "$candidate/settings.gradle" ]; } &&
+                 { [ -f "$candidate/build.gradle.kts" ] || [ -f "$candidate/build.gradle" ]; }; then
                 PROJECT="$candidate"
                 break 2
               fi
-
             done < <(
               find "$root" -type f \
-                \( -path '*/app/build.gradle.kts' \
-                -o -path '*/app/build.gradle' \) \
-                -not -path '*/.git/*' \
-                -not -path '*/.gradle/*' \
-                -print0
+                \( -path '*/app/build.gradle.kts' -o -path '*/app/build.gradle' \) \
+                -not -path '*/.git/*' -not -path '*/.gradle/*' -print0
             )
           done
 
           if [ -z "$PROJECT" ]; then
-            echo "::error::Android Gradle project not found."
-            echo "Project structure:"
-            find "$GITHUB_WORKSPACE" \
-              -maxdepth 5 -type f | sort | head -250
+            echo "::error::Could not find Android project files."
+            echo "Expected settings.gradle(.kts), build.gradle(.kts), and app/build.gradle(.kts)."
+            find "$GITHUB_WORKSPACE" "$RUNNER_TEMP/ostadyar-unpacked" \
+              -maxdepth 6 -type f 2>/dev/null | sort | head -250
             exit 1
           fi
 
-          echo "Project found: $PROJECT"
+          echo "Found project at: $PROJECT"
           echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
 
-      # 6. بررسی ساختار پروژه
-      - name: Check project structure
+      - name: Validate project structure and features
         shell: bash
         run: |
           set -euo pipefail
+          python3 "$PROJECT_DIR/scripts/validate_release.py" \
+            --project-dir "$PROJECT_DIR"
 
-          test -d "$PROJECT_DIR/app"
-          test -f "$PROJECT_DIR/app/build.gradle.kts" \
-            || test -f "$PROJECT_DIR/app/build.gradle"
-
-          test -f "$PROJECT_DIR/settings.gradle.kts" \
-            || test -f "$PROJECT_DIR/settings.gradle"
-
-          test -f "$PROJECT_DIR/build.gradle.kts" \
-            || test -f "$PROJECT_DIR/build.gradle"
-
-          echo "Android project structure is valid."
-
-      # 7. اجازه اجرای Gradle
-      - name: Grant build permissions
+      - name: Build debug APK
+        shell: bash
         run: |
-          chmod -R u+rwX "$PROJECT_DIR"
+          set -euo pipefail
+          gradle --no-daemon --project-dir "$PROJECT_DIR" clean :app:assembleDebug
 
-      # 8. بررسی نسخه Gradle
-      - name: Check Gradle
-        run: gradle --version
-
-      # 9. بررسی تنظیمات پروژه
-      - name: Validate Gradle project
-        run: |
-          gradle \
-            --no-daemon \
-            --project-dir "$PROJECT_DIR" \
-            tasks
-
-      # 10. پاک‌سازی خروجی‌های قبلی
-      - name: Clean project
-        run: |
-          gradle \
-            --no-daemon \
-            --project-dir "$PROJECT_DIR" \
-            clean
-
-      # 11. ساخت APK
-      - name: Build Debug APK
-        run: |
-          gradle \
-            --no-daemon \
-            --project-dir "$PROJECT_DIR" \
-            :app:assembleDebug
-
-      # 12. بررسی وجود APK
       - name: Verify APK
         shell: bash
         run: |
           set -euo pipefail
-
           APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          cp "$APK" "$GITHUB_WORKSPACE/Ostadyar.apk"
+          ls -lh "$GITHUB_WORKSPACE/Ostadyar.apk"
 
-          if [ ! -s "$APK" ]; then
-            echo "::error::APK file was not generated."
-            exit 1
-          fi
-
-          mkdir -p "$GITHUB_WORKSPACE/release"
-          cp "$APK" "$GITHUB_WORKSPACE/release/Ostadyar.apk"
-
-          echo "APK successfully generated."
-          ls -lh "$GITHUB_WORKSPACE/release/Ostadyar.apk"
-
-      # 13. بارگذاری APK برای دانلود
-      - name: Upload Ostadyar APK
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Ostadyar-Android-APK
-          path: release/Ostadyar.apk
+          name: Ostadyar-1.8.0-APK
+          path: Ostadyar.apk
           if-no-files-found: error
           retention-days: 30
 
-      # 14. ذخیره گزارش‌های خطا
       - name: Upload build reports
         if: always()
         uses: actions/upload-artifact@v4
